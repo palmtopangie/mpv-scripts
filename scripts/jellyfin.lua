@@ -68,7 +68,6 @@ end
 
 local function send_request(method, url)
     if #api_key > 0 then
-        local start_time = mp.get_time()
         local request = mp.command_native({
             name = "subprocess",
             capture_stdout = true,
@@ -76,7 +75,6 @@ local function send_request(method, url)
             playback_only = false,
             args = {"curl", "-X", method, url, "-H", "Authorization: MediaBrowser Token=\""..api_key.."\""}
         })
-        msg.debug(string.format("Waited %.3f seconds for response from Jellyfin server", mp.get_time() - start_time))
         return utils.parse_json(request.stdout)
     end
     return nil
@@ -254,7 +252,7 @@ end
 local function update_overlay()
     overlay.data = "{\\fs16}Loading..."
     overlay:update()
-local base_url = options.url.."/Items?userID="..user_id.."&parentId="..parent_id[layer].."&enableImageTypes=Primary&imageTypeLimit=1&fields=PrimaryImageAspectRatio,Taglines,Overview,MediaSources&IsMissing=false&excludeLocationTypes=Virtual"
+    local base_url = options.url.."/Items?userID="..user_id.."&parentId="..parent_id[layer].."&enableImageTypes=Primary&imageTypeLimit=1&fields=PrimaryImageAspectRatio,Taglines,Overview,MediaSources"
     if options.sort_mode == 1 then
         base_url = base_url.."&sortBy=PremiereDate"
     elseif layer == 2 then
@@ -264,14 +262,26 @@ local base_url = options.url.."/Items?userID="..user_id.."&parentId="..parent_id
     end
     local url = base_url.."&searchTerm="..user_query
     local json = send_request("GET", url)
-    if json == nil or #json.Items == 0 then --no results
-        items = send_request("GET", base_url).Items
-    else
-        items = json.Items
+    local fetched = (json and json.Items) or {}
+    if #fetched == 0 then --no results
+        local fallback = send_request("GET", base_url)
+        fetched = (fallback and fallback.Items) or {}
     end
-    local start_time = mp.get_time()
+
+local filtered = {}
+    for _, item in ipairs(fetched) do
+        local is_virtual_item = (item.IsFolder == false) and (
+            item.LocationType == "Virtual"
+            or item.MediaSources == nil
+            or #item.MediaSources == 0
+        )
+        if not is_virtual_item then
+            table.insert(filtered, item)
+        end
+    end
+    items = filtered
+
     update_data()
-    msg.debug(string.format("Updating overlay data took %.3f seconds", mp.get_time() - start_time))
 end
 
 local function width_change(name, data)
@@ -283,33 +293,16 @@ local function play_video()
     toggle_overlay()
     mp.commandv("playlist-play-index", "none")
     mp.command("playlist-clear")
-
-    -- Helper to extract the real filename from Jellyfin's MediaSources
-    local function get_filename(item)
-        local fn = "stream"
-        if item and item.MediaSources and item.MediaSources[1] and item.MediaSources[1].Path then
-            local path = item.MediaSources[1].Path
-            fn = path:match("([^/\\]+)$") or fn
-        end
-        return string.gsub(fn, " ", "%%20")
-    end
-
     if options.use_playlist == "on" then
         for i = 1, #items do
             if i ~= selection[layer] then
-                local fn = get_filename(items[i])
-                mp.commandv("loadfile", options.url.."/Videos/"..items[i].Id.."/stream?static=true&/"..fn, "append")
+                mp.commandv("loadfile", options.url.."/Videos/"..items[i].Id.."/stream?static=true", "append")
             end
         end
     end
-
     local id = items[selection[layer]].Id
-    local fn = get_filename(items[selection[layer]])
-
-    mp.commandv("loadfile", options.url.."/Videos/"..id.."/stream?static=true&/"..fn, "insert-at-play", selection[layer]-1)
-
-    -- Removed to prevent setting the title metadata
-    -- mp.set_property("force-media-title", items[selection[layer]].Name)
+    mp.commandv("loadfile", options.url.."/Videos/"..id.."/stream?static=true", "insert-at-play", selection[layer]-1)
+    mp.set_property("force-media-title", items[selection[layer]].Name)
 end
 
 move_up = function()
@@ -482,8 +475,8 @@ local function check_percent()
 end
 
 local function add_subs()
-local item = get_playing_item()
-if item == nil or item.MediaSources == nil then return end
+    local item = get_playing_item()
+    if item == nil then return end
     for _,source in ipairs(item.MediaSources) do
         if source.Id == item.Id then
             for _,stream in ipairs(source.MediaStreams) do
@@ -499,8 +492,7 @@ end
 
 local function unpause()
     mp.set_property_bool("pause", false)
-    -- Removed to prevent clearing the title metadata
-    -- mp.set_property("force-media-title", "")
+    mp.set_property("force-media-title", "")
 end
 
 local function url_fix(str) -- add more later?
